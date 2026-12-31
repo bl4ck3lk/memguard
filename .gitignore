@@ -1,0 +1,10 @@
+/eat
+/fakeagent
+/guard
+/memguard
+/STATUS.md
+/jobs
+*.dSYM/
+*.log
+.DS_Store
+.worktrees/
