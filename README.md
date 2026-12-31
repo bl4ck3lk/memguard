@@ -39,9 +39,12 @@ The example uses 10 and 70. Memory values labeled GB are multiples of 1,024³ by
 
 Each direct command of a recognized agent starts a job. Its children share the
 job. A nested agent stays out of the job and its own commands start separate
-jobs. memguard tracks detached processes it has seen. For background processes
-without a terminal it can also use inherited environment variable names.
-It skips common system and Applications paths when using that fallback.
+jobs. A known job member stays in its job after its parent exits, even if
+the member still has a terminal. For background processes without a terminal,
+memguard can also use inherited environment variable names. It retries failed
+reads on the next scan. When it excludes a marked app in a common system or
+Applications path, that exclusion extends to the app's helpers. A recognized
+agent still starts its own jobs.
 
 Recognition depends on process names, ancestry and environment markers.
 A shared name or an inherited variable can cause a false match. Short-lived

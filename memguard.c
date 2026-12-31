@@ -20,12 +20,14 @@
 
 #define GB (1024.0 * 1024 * 1024)
 typedef unsigned long long id_t64;
+enum exclusion { ELIGIBLE, APP_TREE, UNVERIFIED };
 typedef struct {
   pid_t pid, up;
   id_t64 id, job;
   double mem;
   char name[MAXCOMLEN + 1];
   char tty, loose, state, mark;
+  enum exclusion excluded;
 } proc;
 
 static double job_limit = 10, mac_limit = 70, least = 2;
@@ -89,30 +91,54 @@ static int marked(proc *p) {
   static char buf[1 << 20];
   int mib[3] = { CTL_KERN, KERN_PROCARGS2, p->pid };
   size_t len = sizeof buf;
-  p->mark = 1;
-  if (!sysctl(mib, 3, buf, &len, 0, 0) && environment_mark(buf, len)) p->mark = 2;
+  if (sysctl(mib, 3, buf, &len, 0, 0)) return 0;
+  p->mark = environment_mark(buf, len) ? 2 : 1;
   return p->mark == 2;
 }
 static int agent(proc *p) { return listed(agents, p->name); }
-// Installed apps and programs of the system. "open -a Docker" gives them the variables of the agent, but they belong to the user.
-static int installed(proc *p) {
-  char path[PROC_PIDPATHINFO_MAXSIZE] = ""; proc_pidpath(p->pid, path, sizeof path); const char *home = getenv("HOME"), *own = path;
+// Apps opened through Launch Services can inherit an agent's environment.
+static enum exclusion app_exclusion(proc *p) {
+  char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+  if (proc_pidpath(p->pid, path, sizeof path) <= 0 || !*path) return UNVERIFIED;
+  const char *home = getenv("HOME"), *own = path;
   if (home && !strncmp(path, home, strlen(home))) own = path + strlen(home);
-  return !*path || !strncmp(own, "/Applications/", 14) || !strncmp(path, "/System/", 8) || !strncmp(path, "/Library/", 9) || !strncmp(path, "/usr/libexec/", 13);
+  if (!strncmp(own, "/Applications/", 14) || !strncmp(path, "/System/", 8) ||
+      !strncmp(path, "/Library/", 9) || !strncmp(path, "/usr/libexec/", 13)) return APP_TREE;
+  return ELIGIBLE;
 }
 
-// The job of a process: the command below the nearest agent. A process that left its parent keeps its job. One that left too fast, or whose agent
-// has an unknown name, is known by its mark. Without a live agent above it, a process with a terminal is somebody's own shell, and no job.
+// A terminal prevents a new match by marker. A known job member keeps its
+// identity when its parent exits, even if it still has a terminal.
 static id_t64 job(proc *p) {
   if (p->state) return p->job;
   p->state = 1;
   if (agent(p) || p->pid == getpid()) return 0;
-  proc *up = p->up > 1 ? find(now, n, p->up) : 0, *old = find(before, m, p->pid);
-  if (old && old->id == p->id) p->mark = old->mark; else old = 0;
-  if (up && agent(up)) p->job = p->id;
-  else if (up && job(up) && !(up->loose && p->tty)) p->job = up->job, p->loose = up->loose;
-  else if (!p->tty && old && old->job) p->job = old->job, p->loose = 1;
-  else if (!p->tty && marked(p) && !installed(p)) p->job = p->id, p->loose = 1;
+  proc *up = p->up > 1 ? find(now, n, p->up) : NULL;
+  proc *old = find(before, m, p->pid);
+  if (old && old->id != p->id) old = NULL;
+  if (old && !strcmp(p->name, old->name)) p->mark = old->mark;
+  if (up && agent(up)) {
+    p->job = p->id;
+  } else if (up && job(up) && !(up->loose && p->tty)) {
+    p->job = up->job;
+    p->loose = up->loose;
+  } else if ((up && up->excluded == APP_TREE) || (old && old->excluded == APP_TREE)) {
+    // A helper of an excluded app can inherit the same marker and later detach.
+    p->excluded = APP_TREE;
+  } else if (old && old->job) {
+    p->job = old->job;
+    p->loose = 1;
+  } else if (up && up->excluded == UNVERIFIED) {
+    p->excluded = UNVERIFIED;
+  } else if (!p->tty) {
+    int has_marker = marked(p);
+    if (!p->mark) p->excluded = UNVERIFIED;
+    else if (has_marker) p->excluded = app_exclusion(p);
+    if (has_marker && p->excluded == ELIGIBLE) {
+      p->job = p->id;
+      p->loose = 1;
+    }
+  }
   return p->job;
 }
 
